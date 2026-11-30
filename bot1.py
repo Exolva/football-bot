@@ -1,12 +1,12 @@
 import asyncio
 from datetime import datetime, timedelta
+import os
 import random
+import re
 import sqlite3
 from aiogram import Bot, Dispatcher, F
 from aiogram.filters import Command
 from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
-
-import os
 from aiohttp import web
 
 TOKEN = os.getenv("BOT_TOKEN")
@@ -22,6 +22,7 @@ cursor = conn.cursor()
 cursor.execute("""
 CREATE TABLE IF NOT EXISTS matches (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
+    chat_id INTEGER,
     match_name TEXT,
     mult_type TEXT DEFAULT 'all',
     multiplier REAL DEFAULT 1.0,
@@ -58,36 +59,102 @@ CREATE TABLE IF NOT EXISTS match_rewards (
 
 cursor.execute("""
 CREATE TABLE IF NOT EXISTS scores (
-    user_id INTEGER PRIMARY KEY,
-    username TEXT,
-    points REAL DEFAULT 0
-)
-""")
-cursor.execute("""
-CREATE TABLE IF NOT EXISTS monthly_scores (
     user_id INTEGER,
-    month TEXT,
+    chat_id INTEGER,
+    username TEXT,
     points REAL DEFAULT 0,
-    PRIMARY KEY (user_id, month)
+    PRIMARY KEY (user_id, chat_id)
 )
 """)
 
-# Миграции структуры базы данных
-for q in [
-    "ALTER TABLE monthly_scores ADD COLUMN username TEXT",
-    "ALTER TABLE predictions ADD COLUMN is_main INTEGER DEFAULT 0",
-    "ALTER TABLE predictions ADD COLUMN stake_paid REAL DEFAULT 0",
-    "ALTER TABLE matches ADD COLUMN is_playoff INTEGER DEFAULT 0",
-    "ALTER TABLE matches ADD COLUMN is_admin_match INTEGER DEFAULT 0",
-    "ALTER TABLE matches ADD COLUMN admin_stake REAL DEFAULT 1.0",
-    "ALTER TABLE matches ADD COLUMN extras_order TEXT",
-    "CREATE UNIQUE INDEX IF NOT EXISTS idx_user_match_pred ON predictions(user_id, match_id, prediction_type, prediction_value)"
-]:
+cursor.execute("""
+CREATE TABLE IF NOT EXISTS monthly_scores (
+    user_id INTEGER,
+    chat_id INTEGER,
+    month TEXT,
+    points REAL DEFAULT 0,
+    username TEXT,
+    PRIMARY KEY (user_id, chat_id, month)
+)
+""")
+
+# --- МИГРАЦИИ И ОБНОВЛЕНИЕ СТРУКТУРЫ ДЛЯ МУЛЬТИЧАТОВ ---
+try:
+    cursor.execute("ALTER TABLE matches ADD COLUMN chat_id INTEGER DEFAULT 0")
+    conn.commit()
+except sqlite3.OperationalError:
+    pass
+
+try:
+    cursor.execute("SELECT chat_id FROM scores LIMIT 1")
+except sqlite3.OperationalError:
+    cursor.execute(
+        "CREATE TABLE IF NOT EXISTS scores_new ("
+        "user_id INTEGER, chat_id INTEGER, username TEXT, points REAL DEFAULT 0, "
+        "PRIMARY KEY (user_id, chat_id))"
+    )
     try:
-        cursor.execute(q)
-        conn.commit()
-    except sqlite3.OperationalError:
+        cursor.execute("INSERT INTO scores_new (user_id, chat_id, username, points) SELECT user_id, 0, username, points FROM scores")
+    except Exception:
         pass
+    cursor.execute("DROP TABLE scores")
+    cursor.execute("ALTER TABLE scores_new RENAME TO scores")
+    conn.commit()
+
+try:
+    cursor.execute("SELECT chat_id FROM monthly_scores LIMIT 1")
+except sqlite3.OperationalError:
+    cursor.execute(
+        "CREATE TABLE IF NOT EXISTS monthly_scores_new ("
+        "user_id INTEGER, chat_id INTEGER, month TEXT, points REAL DEFAULT 0, username TEXT, "
+        "PRIMARY KEY (user_id, chat_id, month))"
+    )
+    try:
+        cursor.execute("INSERT INTO monthly_scores_new (user_id, chat_id, month, points, username) SELECT user_id, 0, month, points, username FROM monthly_scores")
+    except Exception:
+        pass
+    cursor.execute("DROP TABLE monthly_scores")
+    cursor.execute("ALTER TABLE monthly_scores_new RENAME TO monthly_scores")
+    conn.commit()
+
+
+# Единый словарь всех дополнительных ставок: ключ -> (Название, базовые очки)
+EXTRA_BETS_CONFIG = {
+    "no_goals": ("🛡 Матч без голов (0:0)", 6),
+    "pen": ("⚡ Пенальти", 3),
+    "goal90": ("⏱ Гол >90", 4),
+    "btts": ("⚽ Обе забьют", 2),
+    "over45": ("🥅 Тотал больше 4.5", 6),
+    "over35": ("🥅 Тотал больше 3.5", 4),
+    "under25": ("🥅 Тотал меньше 2.5", 3),
+    "ht00": ("⏱ 1-й тайм 0-0", 3),
+    "red": ("🔴 Красная карточка", 4),
+    "goal15": ("⏱ Гол в первые 15 мин", 4),
+    "goalboth": ("⚽ Гол в обоих таймах", 3),
+    "over25": ("🥅 Тотал больше 2.5", 2),
+    "t1clean": ("🛡 К1 сухой матч", 3),
+    "t2clean": ("🛡 К2 сухой матч", 3),
+    "goal30": ("⏱ Гол в первые 30 мин", 3),
+    "comeback": ("🔄 Волевая победа", 4),
+    "brace": ("⚽ Дубль игрока", 4),
+    "ht_win": ("⏱ Победа в 1-м тайме", 4),
+    "own_goal": ("⚽ Автогол", 5),
+    "var_cancel": ("📺 VAR / Отмена гола", 2.5),
+    "adv_К1": ("🏆 Проход К1", 3),
+    "adv_К2": ("🏆 Проход К2", 3),
+}
+
+# Нормализация старых обрезанных ключей в БД (own -> own_goal, no -> no_goals, var -> var_cancel, ht -> ht_win)
+LEGACY_KEY_MAP = {
+    "ht": "ht_win",
+    "own": "own_goal",
+    "no": "no_goals",
+    "var": "var_cancel",
+}
+
+
+def normalize_pred_type(p_type: str) -> str:
+    return LEGACY_KEY_MAP.get(p_type, p_type)
 
 
 # --- АВТОМАТИЧЕСКОЕ ДОБАВЛЕНИЕ ФЛАЖКОВ СТРАН ---
@@ -110,7 +177,6 @@ def decorate_match_name(match_name: str) -> str:
         "бавария": "🇩🇪", "псг": "🇫🇷"
     }
     updated_name = match_name
-    import re
     sorted_keys = sorted(decorations.keys(), key=len, reverse=True)
     for key in sorted_keys:
         emoji = decorations[key]
@@ -161,47 +227,24 @@ async def handle_match_creation(message: Message, is_test: int = 0, is_playoff: 
         return
 
     match_name = decorate_match_name(raw_match_name)
+    chat_id = message.chat.id
     now_time = datetime.now().isoformat()
 
-    base_extra_bets = [
-        ("🛡 Матч без голов (0:0)", "no_goals", 6),
-        ("⚡ Пенальти", "pen", 3),
-        ("⏱ Гол >90", "goal90", 4),
-        ("⚽ Обе забьют", "btts", 2),
-        ("🥅 Тотал больше 4.5", "over45", 6),
-        ("🥅 Тотал больше 3.5", "over35", 4),
-        ("🥅 Тотал меньше 2.5", "under25", 3),
-        ("⏱ 1-й тайм 0-0", "ht00", 3),
-        ("🔴 Красная карточка", "red", 4),
-        ("⏱ Гол в первые 15 мин", "goal15", 4),
-        ("⚽ Гол в обоих таймах", "goalboth", 3),
-        ("🥅 Тотал больше 2.5", "over25", 2),
-        ("🛡 К1 сухой матч", "t1clean", 3),
-        ("🛡 К2 сухой матч", "t2clean", 3),
-        ("⏱ Гол в первые 30 мин", "goal30", 3),
-        ("🔄 Волевая победа", "comeback", 4),
-        ("⚽ Дубль игрока", "brace", 4),
-        ("⏱ Победа в 1-м тайме", "ht_win", 4),
-        ("⚽ Автогол", "own_goal", 5),
-        ("📺 VAR / Отмена гола", "var_cancel", 2.5),
-    ]
-
-    playoff_pool_bets = [
-        ("🏆 Проход К1", "adv_К1", 3),
-        ("🏆 Проход К2", "adv_К2", 3),
-    ]
+    base_extra_keys = [k for k in EXTRA_BETS_CONFIG if not k.startswith("adv_")]
+    playoff_pool_keys = ["adv_К1", "adv_К2"]
 
     if is_playoff:
-        sampled_extras = playoff_pool_bets + random.sample(base_extra_bets, 6)
-        random.shuffle(sampled_extras)
+        sampled_keys = playoff_pool_keys + random.sample(base_extra_keys, 6)
+        random.shuffle(sampled_keys)
     else:
-        sampled_extras = random.sample(base_extra_bets, 8)
+        sampled_keys = random.sample(base_extra_keys, 8)
 
-    extras_order_str = ",".join([item[1] for item in sampled_extras])
+    extras_order_str = ",".join(sampled_keys)
 
     cursor.execute(
-        "INSERT INTO matches (match_name, mult_type, multiplier, status, is_test, is_playoff, is_admin_match, admin_stake, extras_order, created_at) VALUES (?, ?, ?, 'active', ?, ?, ?, 1.0, ?, ?)",
-        (match_name, mult_type, multiplier, is_test, is_playoff, is_admin_match, extras_order_str, now_time),
+        "INSERT INTO matches (chat_id, match_name, mult_type, multiplier, status, is_test, is_playoff, is_admin_match, admin_stake, extras_order, created_at) "
+        "VALUES (?, ?, ?, ?, 'active', ?, ?, ?, 1.0, ?, ?)",
+        (chat_id, match_name, mult_type, multiplier, is_test, is_playoff, is_admin_match, extras_order_str, now_time),
     )
     conn.commit()
     match_id = cursor.lastrowid
@@ -239,13 +282,16 @@ async def handle_match_creation(message: Message, is_test: int = 0, is_playoff: 
 async def create_match(message: Message):
     await handle_match_creation(message, is_test=0, is_playoff=0, is_admin_match=0)
 
+
 @dp.message(Command("testmatch"))
 async def create_test_match(message: Message):
     await handle_match_creation(message, is_test=1, is_playoff=0, is_admin_match=0)
 
+
 @dp.message(Command("playoff"))
 async def create_playoff_match(message: Message):
     await handle_match_creation(message, is_test=0, is_playoff=1, is_admin_match=0)
+
 
 @dp.message(Command("adminmatch"))
 async def create_admin_match(message: Message):
@@ -279,7 +325,11 @@ async def delete_match(message: Message):
 @dp.callback_query(F.data.startswith("open_match_"))
 async def open_match_bets(callback: CallbackQuery):
     match_id = int(callback.data.split("_")[2])
-    cursor.execute("SELECT match_name, mult_type, multiplier, is_test, is_playoff, is_admin_match, extras_order, created_at, status FROM matches WHERE id = ?", (match_id,))
+    cursor.execute(
+        "SELECT match_name, mult_type, multiplier, is_test, is_playoff, is_admin_match, extras_order, created_at, status "
+        "FROM matches WHERE id = ?",
+        (match_id,),
+    )
     match = cursor.fetchone()
     if not match:
         await callback.answer("❌ Матч не найден!", show_alert=True)
@@ -328,39 +378,15 @@ async def open_match_bets(callback: CallbackQuery):
         [InlineKeyboardButton(text="🎯 ─── ДОП. СТАВКИ (выберите 1) ─── 🎯", callback_data="header_extra")],
     ]
 
-    base_extra_dict = {
-        "no_goals": ("🛡 Матч без голов (0:0)", 6),
-        "pen": ("⚡ Пенальти", 3),
-        "goal90": ("⏱ Гол >90", 4),
-        "btts": ("⚽ Обе забьют", 2),
-        "over45": ("🥅 Тотал больше 4.5", 6),
-        "over35": ("🥅 Тотал больше 3.5", 4),
-        "under25": ("🥅 Тотал меньше 2.5", 3),
-        "ht00": ("⏱ 1-й тайм 0-0", 3),
-        "red": ("🔴 Красная карточка", 4),
-        "goal15": ("⏱ Гол в первые 15 мин", 4),
-        "goalboth": ("⚽ Гол в обоих таймах", 3),
-        "over25": ("🥅 Тотал больше 2.5", 2),
-        "t1clean": ("🛡 К1 сухой матч", 3),
-        "t2clean": ("🛡 К2 сухой матч", 3),
-        "goal30": ("⏱ Гол в первые 30 мин", 3),
-        "comeback": ("🔄 Волевая победа", 4),
-        "brace": ("⚽ Дубль игрока", 4),
-        "ht_win": ("⏱ Победа в 1-м тайме", 4),
-        "own_goal": ("⚽ Автогол", 5),
-        "var_cancel": ("📺 VAR / Отмена гола", 2.5),
-        "adv_К1": ("🏆 Проход К1", 3),
-        "adv_К2": ("🏆 Проход К2", 3),
-    }
-
     extras_list = extras_order_str.split(",") if extras_order_str else []
-    
+
     for idx, raw_type in enumerate(extras_list, start=1):
-        if raw_type in base_extra_dict:
-            title, base_p = base_extra_dict[raw_type]
-            val_marker = "К1" if "К1" in raw_type else ("К2" if "К2" in raw_type else "")
-            pts_val = get_pts(base_p, raw_type, val_marker)
-            keyboard_rows.append([InlineKeyboardButton(text=f"{idx}. {title} ({pts_val}б)", callback_data=f"bet_{match_id}_{raw_type}")])
+        norm_type = normalize_pred_type(raw_type)
+        if norm_type in EXTRA_BETS_CONFIG:
+            title, base_p = EXTRA_BETS_CONFIG[norm_type]
+            val_marker = "К1" if "К1" in norm_type else ("К2" if "К2" in norm_type else "")
+            pts_val = get_pts(base_p, norm_type, val_marker)
+            keyboard_rows.append([InlineKeyboardButton(text=f"{idx}. {title} ({pts_val}б)", callback_data=f"bet_{match_id}_{norm_type}")])
 
     keyboard_rows.append([InlineKeyboardButton(text="◀️ Свернуть прогноз", callback_data=f"close_match_{match_id}")])
 
@@ -446,23 +472,29 @@ async def process_header_click(callback: CallbackQuery):
 async def process_bet(callback: CallbackQuery):
     parts = callback.data.split("_")
     match_id = int(parts[1])
-    pred_type = parts[2]
-    
-    if pred_type == "ht":
-        pred_type = "ht_win"
 
-    pred_value = "К1" if pred_type == "adv_К1" else ("К2" if pred_type == "adv_К2" else ("да" if pred_type != "main" else parts[3]))
+    if parts[2] == "main":
+        pred_type = "main"
+        pred_value = parts[3]
+    else:
+        pred_type = normalize_pred_type("_".join(parts[2:]))
+        if pred_type == "adv_К1":
+            pred_value = "К1"
+        elif pred_type == "adv_К2":
+            pred_value = "К2"
+        else:
+            pred_value = "да"
 
     user_id = callback.from_user.id
     username = callback.from_user.full_name
 
-    cursor.execute("SELECT status, created_at, is_admin_match, mult_type, multiplier FROM matches WHERE id = ?", (match_id,))
+    cursor.execute("SELECT status, created_at, is_admin_match, mult_type, multiplier, chat_id FROM matches WHERE id = ?", (match_id,))
     match = cursor.fetchone()
     if not match:
         await callback.answer("❌ Матч не найден!", show_alert=True)
         return
 
-    status, created_at_str, is_admin_match, mult_type, multiplier = match[0], match[1], match[2], match[3], match[4]
+    status, created_at_str, is_admin_match, mult_type, multiplier, chat_id = match[0], match[1], match[2], match[3], match[4], match[5]
     if status != "active":
         await callback.answer("❌ Прием прогнозов закрыт!", show_alert=True)
         return
@@ -503,15 +535,7 @@ async def process_bet(callback: CallbackQuery):
         if pred_type == "main":
             base = 5.0 if pred_value == "Ничья" else 3.0
         else:
-            extra_base_points = {
-                "no_goals": 6.0, "pen": 3.0, "goal90": 4.0, "btts": 2.0, "over45": 6.0, "over35": 4.0, "under25": 3.0,
-                "ht00": 3.0, "red": 4.0, "goal15": 4.0, "goalboth": 3.0,
-                "over25": 2.0, "t1clean": 3.0, "t2clean": 3.0,
-                "goal30": 3.0, "comeback": 4.0, "brace": 4.0,
-                "ht_win": 4.0, "own_goal": 5.0, "var_cancel": 2.5,
-                "adv_К1": 3.0, "adv_К2": 3.0
-            }
-            base = extra_base_points.get(pred_type, 3.0)
+            base = float(EXTRA_BETS_CONFIG.get(pred_type, ("", 3.0))[1])
 
         calculated = base * multiplier if multiplier != 1.0 else base
         if mult_type in ["t1", "t2"]:
@@ -527,7 +551,7 @@ async def process_bet(callback: CallbackQuery):
     current_month = datetime.now().strftime("%Y-%m")
 
     if is_admin_match and stake_cost > 0:
-        cursor.execute("SELECT points FROM scores WHERE user_id = ?", (user_id,))
+        cursor.execute("SELECT points FROM scores WHERE user_id = ? AND chat_id = ?", (user_id, chat_id))
         user_score_row = cursor.fetchone()
         current_user_pts = user_score_row[0] if user_score_row else 0.0
 
@@ -536,24 +560,32 @@ async def process_bet(callback: CallbackQuery):
             await callback.answer(f"❌ Недостаточно баллов для ставки! Нужно: {cost_str} бал.", show_alert=True)
             return
 
-        cursor.execute("UPDATE scores SET points = points - ? WHERE user_id = ?", (stake_cost, user_id))
-        cursor.execute("UPDATE monthly_scores SET points = points - ? WHERE user_id = ? AND month = ?", (stake_cost, user_id, current_month))
+        cursor.execute("UPDATE scores SET points = points - ? WHERE user_id = ? AND chat_id = ?", (stake_cost, user_id, chat_id))
+        cursor.execute(
+            "UPDATE monthly_scores SET points = points - ? WHERE user_id = ? AND chat_id = ? AND month = ?",
+            (stake_cost, user_id, chat_id, current_month),
+        )
 
     try:
         cursor.execute(
             "INSERT INTO predictions (user_id, match_id, prediction_type, prediction_value, stake_paid, is_main) VALUES (?, ?, ?, ?, ?, 0)",
             (user_id, match_id, pred_type, pred_value, stake_cost),
         )
-        cursor.execute("INSERT OR IGNORE INTO scores (user_id, username, points) VALUES (?, ?, 0.0)", (user_id, username))
+        cursor.execute("INSERT OR IGNORE INTO scores (user_id, chat_id, username, points) VALUES (?, ?, ?, 0.0)", (user_id, chat_id, username))
+        cursor.execute("UPDATE scores SET username = ? WHERE user_id = ? AND chat_id = ?", (username, user_id, chat_id))
         conn.commit()
-        
+
+        display_choice = pred_value if pred_type == "main" else EXTRA_BETS_CONFIG.get(pred_type, (pred_value, 0))[0]
         cost_str = int(stake_cost) if stake_cost.is_integer() else round(stake_cost, 1)
         msg_suffix = f"\n💰 Списано со счета: {cost_str} бал." if is_admin_match else ""
-        await callback.answer(f"✅ Ставка принята!\nВаш выбор: {pred_value}{msg_suffix}", show_alert=True)
+        await callback.answer(f"✅ Ставка принята!\nВаш выбор: {display_choice}{msg_suffix}", show_alert=True)
     except Exception:
         if is_admin_match and stake_cost > 0:
-            cursor.execute("UPDATE scores SET points = points + ? WHERE user_id = ?", (stake_cost, user_id))
-            cursor.execute("UPDATE monthly_scores SET points = points + ? WHERE user_id = ? AND month = ?", (stake_cost, user_id, current_month))
+            cursor.execute("UPDATE scores SET points = points + ? WHERE user_id = ? AND chat_id = ?", (stake_cost, user_id, chat_id))
+            cursor.execute(
+                "UPDATE monthly_scores SET points = points + ? WHERE user_id = ? AND chat_id = ? AND month = ?",
+                (stake_cost, user_id, chat_id, current_month),
+            )
             conn.commit()
         await callback.answer("⚠️ Ошибка сохранения.", show_alert=True)
 
@@ -589,7 +621,7 @@ async def show_match_votes(message: Message):
         f"👥 Участников сделали прогноз: <b>{total_users}</b>\n"
         f"🔒 <i>Список ставок скрыт для компактности.</i>",
         reply_markup=keyboard,
-        parse_mode="HTML"
+        parse_mode="HTML",
     )
 
 
@@ -599,13 +631,13 @@ async def callback_toggle_preds(callback: CallbackQuery):
     match_id = int(parts[2])
     action = parts[3]
 
-    cursor.execute("SELECT match_name, is_test, is_playoff, is_admin_match FROM matches WHERE id = ?", (match_id,))
+    cursor.execute("SELECT match_name, is_test, is_playoff, is_admin_match, chat_id FROM matches WHERE id = ?", (match_id,))
     match = cursor.fetchone()
     if not match:
         await callback.answer("❌ Матч не найден!", show_alert=True)
         return
 
-    match_name, is_test, is_playoff, is_admin_match = match[0], match[1], match[2], match[3]
+    match_name, is_test, is_playoff, is_admin_match, chat_id = match[0], match[1], match[2], match[3], match[4]
     test_label = " 🧪 [ТЕСТОВЫЙ]" if is_test else (" 🏆 [ПЛЕЙ-ОФФ]" if is_playoff else (" 👑 [ОТ АДМИНА]" if is_admin_match else ""))
 
     if action == "close":
@@ -629,9 +661,9 @@ async def callback_toggle_preds(callback: CallbackQuery):
     cursor.execute("""
         SELECT p.user_id, s.username, p.prediction_type, p.prediction_value 
         FROM predictions p
-        LEFT JOIN scores s ON p.user_id = s.user_id
+        LEFT JOIN scores s ON p.user_id = s.user_id AND s.chat_id = ?
         WHERE p.match_id = ?
-    """, (match_id,))
+    """, (chat_id, match_id))
     predictions = cursor.fetchall()
 
     if not predictions:
@@ -639,45 +671,19 @@ async def callback_toggle_preds(callback: CallbackQuery):
         return
 
     users_data = {}
-    
-    full_type_labels = {
-        "main": "Исход",
-        "adv_К1": "Проход К1",
-        "adv_К2": "Проход К2",
-        "no_goals": "Матч без голов (0:0)",
-        "pen": "Пенальти",
-        "goal90": "Гол >90",
-        "btts": "Обе забьют",
-        "over45": "Тотал больше 4.5",
-        "over35": "Тотал больше 3.5",
-        "under25": "Тотал меньше 2.5",
-        "ht00": "1-й тайм 0-0",
-        "red": "Красная карточка",
-        "goal15": "Гол в первые 15 мин",
-        "goalboth": "⚽ Гол в обоих таймах",
-        "over25": "Тотал больше 2.5",
-        "t1clean": "К1 сухой матч",
-        "t2clean": "К2 сухой матч",
-        "goal30": "Гол в первые 30 мин",
-        "comeback": "Волевая победа",
-        "brace": "Дубль игрока",
-        "ht_win": "Победа в 1-м тайме",
-        "ht": "Победа в 1-м тайме",
-        "own_goal": "Автогол",
-        "var_cancel": "VAR / Отмена гола"
-    }
 
-    for uid, uname, p_type, p_val in predictions:
+    for uid, uname, raw_p_type, p_val in predictions:
         name = uname if uname else f"ID: {uid}"
         if name not in users_data:
             users_data[name] = []
-        
-        label = full_type_labels.get(p_type, p_type)
-        
-        if p_type != "main" and not p_type.startswith("adv_"):
-            users_data[name].append(f"<b>{label}</b>")
+
+        p_type = normalize_pred_type(raw_p_type)
+
+        if p_type == "main":
+            users_data[name].append(f"Исход: <b>{p_val}</b>")
         else:
-            users_data[name].append(f"{label}: <b>{p_val}</b>")
+            label = EXTRA_BETS_CONFIG.get(p_type, (p_type, 0))[0]
+            users_data[name].append(f"<b>{label}</b>")
 
     text = f"📋 <b>Полные прогнозы на матч{test_label} (ID: {match_id}):</b>\n🏟 <i>{match_name}</i>\n\n"
     for name, bets in users_data.items():
@@ -707,16 +713,24 @@ async def finish_match(message: Message):
         return
 
     match_id = int(args[0])
-    cursor.execute("SELECT match_name, mult_type, multiplier, status, is_test, is_playoff, is_admin_match, extras_order FROM matches WHERE id = ?", (match_id,))
+    cursor.execute(
+        "SELECT match_name, mult_type, multiplier, status, is_test, is_playoff, is_admin_match, extras_order, chat_id "
+        "FROM matches WHERE id = ?",
+        (match_id,),
+    )
     match = cursor.fetchone()
     if not match:
         await message.answer("❌ Матч с таким ID не найден.")
         return
 
-    match_name, mult_type, multiplier, status, is_test, is_playoff, is_admin_match, extras_order_str = match
-    
-    if status == 'finished':
-        await message.answer(f"⚠️ Итоги для матча ID `{match_id}` уже подведены!\nЕсли вы ошиблись, сначала отмените их командой: `/unfinish {match_id}`", parse_mode="Markdown")
+    match_name, mult_type, multiplier, status, is_test, is_playoff, is_admin_match, extras_order_str, chat_id = match
+
+    if status == "finished":
+        await message.answer(
+            f"⚠️ Итоги для матча ID `{match_id}` уже подведены!\n"
+            f"Если вы ошиблись, сначала отмените их командой: `/unfinish {match_id}`",
+            parse_mode="Markdown",
+        )
         return
 
     cursor.execute("UPDATE matches SET status = 'finished' WHERE id = ?", (match_id,))
@@ -739,46 +753,20 @@ async def finish_match(message: Message):
 
     for num in winning_numbers:
         if 1 <= num <= len(extras_list):
-            item_type = extras_list[num - 1]
+            item_type = normalize_pred_type(extras_list[num - 1])
             winning_extras.add(item_type)
 
     cursor.execute("SELECT user_id, prediction_type, prediction_value, stake_paid FROM predictions WHERE match_id = ?", (match_id,))
     all_predictions = cursor.fetchall()
 
     user_bets = {}
-    for uid, p_type, p_val, stake_paid in all_predictions:
-        if p_type == "ht":
-            p_type = "ht_win"
+    for uid, raw_p_type, p_val, stake_paid in all_predictions:
+        p_type = normalize_pred_type(raw_p_type)
         if uid not in user_bets:
             user_bets[uid] = []
         user_bets[uid].append((p_type, p_val, stake_paid))
 
-    base_extra_dict = {
-        "no_goals": "🛡 Матч без голов (0:0)",
-        "pen": "⚡ Пенальти",
-        "goal90": "⏱ Гол >90",
-        "btts": "⚽ Обе забьют",
-        "over45": "🥅 Тотал больше 4.5",
-        "over35": "🥅 Тотал больше 3.5",
-        "under25": "🥅 Тотал меньше 2.5",
-        "ht00": "⏱ 1-й тайм 0-0",
-        "red": "🔴 Красная карточка",
-        "goal15": "⏱ Гол в первые 15 мин",
-        "goalboth": "⚽ Гол в обоих таймах",
-        "over25": "🥅 Тотал больше 2.5",
-        "t1clean": "🛡 К1 сухой матч",
-        "t2clean": "🛡 К2 сухой матч",
-        "goal30": "⏱ Гол в первые 30 мин",
-        "comeback": "🔄 Волевая победа",
-        "brace": "⚽ Дубль игрока",
-        "ht_win": "⏱ Победа в 1-м тайме",
-        "own_goal": "⚽ Автогол",
-        "var_cancel": "📺 VAR / Отмена гола",
-        "adv_К1": "🏆 Проход К1",
-        "adv_К2": "🏆 Проход К2",
-    }
-
-    winning_extras_names = [base_extra_dict.get(ex, ex) for ex in winning_extras]
+    winning_extras_names = [EXTRA_BETS_CONFIG.get(ex, (ex, 0))[0] for ex in winning_extras]
 
     match_type_label = " (ТЕСТОВЫЙ)" if is_test else (" (ПЛЕЙ-ОФФ)" if is_playoff else (" (ОТ АДМИНА — РИСК)" if is_admin_match else ""))
     results_text = (
@@ -786,9 +774,9 @@ async def finish_match(message: Message):
         f"⚽ Исход: **{real_main}**" + (f" | 🏆 Проход: **{real_adv}**" if is_playoff and real_adv else "") + "\n"
     )
     if winning_extras_names:
-        results_text += f"🎯 Сыгравшие доп. ставки: " + ", ".join([f"*{n}*" for n in winning_extras_names]) + "\n\n"
+        results_text += "🎯 Сыгравшие доп. ставки: " + ", ".join([f"*{n}*" for n in winning_extras_names]) + "\n\n"
     else:
-        results_text += f"🎯 Доп. ставки не сыграли.\n\n"
+        results_text += "🎯 Доп. ставки не сыграли.\n\n"
 
     if is_test:
         results_text += "🧪 Это был тестовый матч, очки не начислялись."
@@ -814,18 +802,10 @@ async def finish_match(message: Message):
                     is_win = True
             elif p_type in ["adv_К1", "adv_К2"]:
                 base_p = 3
-                if real_adv and p_val == real_adv:
+                if (real_adv and p_val == real_adv) or (p_type in winning_extras):
                     is_win = True
             else:
-                extra_base_points = {
-                    "no_goals": 6, "pen": 3, "goal90": 4, "btts": 2, "over45": 6, "over35": 4, "under25": 3,
-                    "ht00": 3, "red": 4, "goal15": 4, "goalboth": 3,
-                    "over25": 2, "t1clean": 3, "t2clean": 3,
-                    "goal30": 3, "comeback": 4, "brace": 4,
-                    "ht_win": 4, "own_goal": 5, "var_cancel": 2.5,
-                    "adv_К1": 3, "adv_К2": 3
-                }
-                base_p = extra_base_points.get(p_type, 3)
+                base_p = EXTRA_BETS_CONFIG.get(p_type, ("", 3))[1]
                 if p_type in winning_extras and p_val == "да":
                     is_win = True
 
@@ -835,9 +815,17 @@ async def finish_match(message: Message):
                 else:
                     calculated = base_p * multiplier if multiplier != 1.0 else float(base_p)
                     if mult_type in ["t1", "t2"]:
-                        if mult_type == "t1" and (p_type == "main" and p_val == "П1") or (p_type == "adv_К1" and p_val == "К1") or (p_type == "t1clean"):
+                        if mult_type == "t1" and (
+                            (p_type == "main" and p_val == "П1")
+                            or (p_type == "adv_К1" and p_val == "К1")
+                            or (p_type == "t1clean")
+                        ):
                             calculated *= 0.9
-                        elif mult_type == "t2" and (p_type == "main" and p_val == "П2") or (p_type == "adv_К2" and p_val == "К2") or (p_type == "t2clean"):
+                        elif mult_type == "t2" and (
+                            (p_type == "main" and p_val == "П2")
+                            or (p_type == "adv_К2" and p_val == "К2")
+                            or (p_type == "t2clean")
+                        ):
                             calculated *= 0.9
                         else:
                             calculated *= 1.15
@@ -845,34 +833,38 @@ async def finish_match(message: Message):
 
                 earned_points += pts
                 p_fmt = int(pts) if pts.is_integer() else round(pts, 1)
-                
-                label_name = base_extra_dict.get(p_type, "Исход" if p_type == "main" else p_val)
+
+                label_name = "Исход" if p_type == "main" else EXTRA_BETS_CONFIG.get(p_type, (p_val, 0))[0]
                 details.append(f"{label_name} +{p_fmt}")
 
         if earned_points > 0:
             total_winners += 1
             cursor.execute("INSERT INTO match_rewards (match_id, user_id, points) VALUES (?, ?, ?)", (match_id, user_id, earned_points))
-            cursor.execute("UPDATE scores SET points = points + ? WHERE user_id = ?", (earned_points, user_id))
-            
-            cursor.execute("SELECT username FROM scores WHERE user_id = ?", (user_id,))
+            cursor.execute(
+                "INSERT OR IGNORE INTO scores (user_id, chat_id, username, points) VALUES (?, ?, 'Игрок', 0.0)",
+                (user_id, chat_id),
+            )
+            cursor.execute("UPDATE scores SET points = points + ? WHERE user_id = ? AND chat_id = ?", (earned_points, user_id, chat_id))
+
+            cursor.execute("SELECT username FROM scores WHERE user_id = ? AND chat_id = ?", (user_id, chat_id))
             uname_row = cursor.fetchone()
             uname = uname_row[0] if uname_row else "Игрок"
 
             cursor.execute("""
-                INSERT INTO monthly_scores (user_id, month, username, points) 
-                VALUES (?, ?, ?, ?)
-                ON CONFLICT(user_id, month) 
+                INSERT INTO monthly_scores (user_id, chat_id, month, username, points) 
+                VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(user_id, chat_id, month) 
                 DO UPDATE SET points = points + ?, username = ?
-            """, (user_id, current_month, uname, earned_points, earned_points, uname))
+            """, (user_id, chat_id, current_month, uname, earned_points, earned_points, uname))
             conn.commit()
 
-            cursor.execute("SELECT username, points FROM scores WHERE user_id = ?", (user_id,))
+            cursor.execute("SELECT username, points FROM scores WHERE user_id = ? AND chat_id = ?", (user_id, chat_id))
             user_info = cursor.fetchone()
             total_pts_str = int(user_info[1]) if user_info[1].is_integer() else round(user_info[1], 1)
             results_text += f"👤 {user_info[0]}: {', '.join(details)} (Всего: **{total_pts_str}** бал.)\n"
         else:
             if is_admin_match:
-                cursor.execute("SELECT username FROM scores WHERE user_id = ?", (user_id,))
+                cursor.execute("SELECT username FROM scores WHERE user_id = ? AND chat_id = ?", (user_id, chat_id))
                 uname_row = cursor.fetchone()
                 uname = uname_row[0] if uname_row else "Игрок"
                 results_text += f"👤 {uname}: ставки не сыграли (сгорели ❌)\n"
@@ -897,14 +889,14 @@ async def unfinish_match(message: Message):
         return
 
     match_id = int(args[0])
-    cursor.execute("SELECT match_name, status, is_admin_match FROM matches WHERE id = ?", (match_id,))
+    cursor.execute("SELECT match_name, status, is_admin_match, chat_id FROM matches WHERE id = ?", (match_id,))
     match = cursor.fetchone()
     if not match:
         await message.answer(f"❌ Матч с ID `{match_id}` не найден.", parse_mode="Markdown")
         return
 
-    match_name, status, is_admin_match = match[0], match[1], match[2]
-    if status != 'finished':
+    match_name, status, is_admin_match, chat_id = match[0], match[1], match[2], match[3]
+    if status != "finished":
         await message.answer(f"⚠️ Матч ID `{match_id}` не числится завершенным.", parse_mode="Markdown")
         return
 
@@ -914,26 +906,32 @@ async def unfinish_match(message: Message):
     current_month = datetime.now().strftime("%Y-%m")
 
     for user_id, pts in rewards:
-        cursor.execute("UPDATE scores SET points = MAX(0, points - ?) WHERE user_id = ?", (pts, user_id))
-        cursor.execute("UPDATE monthly_scores SET points = MAX(0, points - ?) WHERE user_id = ? AND month = ?", (pts, user_id, current_month))
+        cursor.execute("UPDATE scores SET points = MAX(0, points - ?) WHERE user_id = ? AND chat_id = ?", (pts, user_id, chat_id))
+        cursor.execute(
+            "UPDATE monthly_scores SET points = MAX(0, points - ?) WHERE user_id = ? AND chat_id = ? AND month = ?",
+            (pts, user_id, chat_id, current_month),
+        )
 
     if is_admin_match:
         cursor.execute("SELECT user_id, stake_paid FROM predictions WHERE match_id = ?", (match_id,))
         predictors = cursor.fetchall()
         for uid, stake_paid in predictors:
-            cursor.execute("UPDATE scores SET points = points + ? WHERE user_id = ?", (stake_paid, uid))
-            cursor.execute("UPDATE monthly_scores SET points = points + ? WHERE user_id = ? AND month = ?", (stake_paid, uid, current_month))
+            cursor.execute("UPDATE scores SET points = points + ? WHERE user_id = ? AND chat_id = ?", (stake_paid, uid, chat_id))
+            cursor.execute(
+                "UPDATE monthly_scores SET points = points + ? WHERE user_id = ? AND chat_id = ? AND month = ?",
+                (stake_paid, uid, chat_id, current_month),
+            )
 
     cursor.execute("DELETE FROM match_rewards WHERE match_id = ?", (match_id,))
     cursor.execute("UPDATE matches SET status = 'active' WHERE id = ?", (match_id,))
     conn.commit()
 
-    refund_note = f"\n💰 Исходные ставки возвращены игрокам на баланс." if is_admin_match else ""
+    refund_note = "\n💰 Исходные ставки возвращены игрокам на баланс." if is_admin_match else ""
     await message.answer(
         f"🔄 **Итоги матча отменены!**\n"
         f"🏟 *{match_name}* (ID: {match_id})\n\n"
         f"✅ Начисленные баллы аннулированы.{refund_note} Прием прогнозов возобновлен.",
-        parse_mode="Markdown"
+        parse_mode="Markdown",
     )
 
 
@@ -949,58 +947,68 @@ async def add_points(message: Message):
     except ValueError:
         return
     target_username = " ".join(args[:-1])
-    cursor.execute("SELECT user_id, username, points FROM scores WHERE username LIKE ?", (f"%{target_username}%",))
+    chat_id = message.chat.id
+
+    cursor.execute("SELECT user_id, username, points FROM scores WHERE chat_id = ? AND username LIKE ?", (chat_id, f"%{target_username}%"))
     user = cursor.fetchone()
     if not user:
-        await message.answer(f"❌ Участник '{target_username}' не найден.")
+        await message.answer(f"❌ Участник '{target_username}' в этом чате не найден.")
         return
     user_id, found_username, current_points = user
     new_points = current_points + points_to_add
     current_month = datetime.now().strftime("%Y-%m")
-    cursor.execute("UPDATE scores SET points = ? WHERE user_id = ?", (new_points, user_id))
+
+    cursor.execute("UPDATE scores SET points = ? WHERE user_id = ? AND chat_id = ?", (new_points, user_id, chat_id))
     cursor.execute("""
-        INSERT INTO monthly_scores (user_id, month, username, points) 
-        VALUES (?, ?, ?, ?)
-        ON CONFLICT(user_id, month) 
+        INSERT INTO monthly_scores (user_id, chat_id, month, username, points) 
+        VALUES (?, ?, ?, ?, ?)
+        ON CONFLICT(user_id, chat_id, month) 
         DO UPDATE SET points = points + ?, username = ?
-    """, (user_id, current_month, found_username, points_to_add, points_to_add, found_username))
+    """, (user_id, chat_id, current_month, found_username, points_to_add, points_to_add, found_username))
     conn.commit()
     fmt = lambda v: int(v) if v.is_integer() else round(v, 1)
-    await message.answer(f"✅ Игроку **{found_username}** изменено на `{fmt(new_points)}` бал.", parse_mode="Markdown")
+    await message.answer(f"✅ Игроку **{found_username}** изменено на `{fmt(new_points)}` бал. в этом чате.", parse_mode="Markdown")
 
 
 @dp.message(Command("reset_scores"))
 async def reset_scores(message: Message):
     if message.from_user.id not in ADMIN_IDS:
         return
-    cursor.execute("UPDATE scores SET points = 0")
-    cursor.execute("UPDATE monthly_scores SET points = 0")
-    cursor.execute("DELETE FROM match_rewards")
+    chat_id = message.chat.id
+    cursor.execute("UPDATE scores SET points = 0 WHERE chat_id = ?", (chat_id,))
+    cursor.execute("UPDATE monthly_scores SET points = 0 WHERE chat_id = ?", (chat_id,))
+    cursor.execute("DELETE FROM match_rewards WHERE match_id IN (SELECT id FROM matches WHERE chat_id = ?)", (chat_id,))
     conn.commit()
-    await message.answer("🔄 Все таблицы баллов обнулены!")
+    await message.answer("🔄 Таблицы баллов для этого чата обнулены!")
 
 
 @dp.message(Command("clear_matches"))
 async def clear_matches(message: Message):
     if message.from_user.id not in ADMIN_IDS:
         return
-    cursor.execute("DELETE FROM predictions")
-    cursor.execute("DELETE FROM match_rewards")
-    cursor.execute("DELETE FROM matches")
+    chat_id = message.chat.id
+    cursor.execute("DELETE FROM predictions WHERE match_id IN (SELECT id FROM matches WHERE chat_id = ?)", (chat_id,))
+    cursor.execute("DELETE FROM match_rewards WHERE match_id IN (SELECT id FROM matches WHERE chat_id = ?)", (chat_id,))
+    cursor.execute("DELETE FROM matches WHERE chat_id = ?", (chat_id,))
     conn.commit()
-    await message.answer("🗑 База данных матчей очищена!")
+    await message.answer("🗑 База данных матчей для этого чата очищена!")
 
 
 @dp.message(Command("table"))
 async def show_table(message: Message):
+    chat_id = message.chat.id
     current_month = datetime.now().strftime("%Y-%m")
-    cursor.execute("SELECT username, points FROM scores ORDER BY points DESC LIMIT 10")
+
+    cursor.execute("SELECT username, points FROM scores WHERE chat_id = ? ORDER BY points DESC LIMIT 10", (chat_id,))
     top_all = cursor.fetchall()
-    cursor.execute("SELECT username, points FROM monthly_scores WHERE month = ? ORDER BY points DESC LIMIT 10", (current_month,))
+    cursor.execute(
+        "SELECT username, points FROM monthly_scores WHERE chat_id = ? AND month = ? ORDER BY points DESC LIMIT 10",
+        (chat_id, current_month),
+    )
     top_month = cursor.fetchall()
 
     if not top_all and not top_month:
-        await message.answer("📊 Таблицы лидеров пока пусты.", parse_mode="HTML")
+        await message.answer("📊 Таблицы лидеров для этого чата пока пусты.", parse_mode="HTML")
         return
 
     text = f"📅 <b>СТАТИСТИКА ЗА ТЕКУЩИЙ МЕСЯЦ ({current_month})</b>\n"
@@ -1025,6 +1033,7 @@ async def show_table(message: Message):
 async def handle_ping(request):
     return web.Response(text="Bot is active and running!")
 
+
 async def run_web_server():
     app = web.Application()
     app.router.add_get("/", handle_ping)
@@ -1035,6 +1044,7 @@ async def run_web_server():
     await site.start()
     print(f"Веб-сервер запущен на порту {port}")
 
+
 async def main():
     if not TOKEN:
         print("❌ ОШИБКА: Не задан BOT_TOKEN в переменных окружения!")
@@ -1042,9 +1052,10 @@ async def main():
 
     print("Запуск веб-сервера и Telegram бота...")
     asyncio.create_task(run_web_server())
-    
+
     await bot.delete_webhook(drop_pending_updates=True)
     await dp.start_polling(bot)
+
 
 if __name__ == "__main__":
     try:
