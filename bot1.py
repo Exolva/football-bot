@@ -970,6 +970,17 @@ async def add_points(message: Message):
     await message.answer(f"✅ Игроку **{found_username}** изменено на `{fmt(new_points)}` бал. в этом чате.", parse_mode="Markdown")
 
 
+@dp.message(Command("reset_month"))
+async def reset_month_scores(message: Message):
+    if message.from_user.id not in ADMIN_IDS:
+        return
+    chat_id = message.chat.id
+    current_month = datetime.now().strftime("%Y-%m")
+    cursor.execute("DELETE FROM monthly_scores WHERE chat_id = ? AND month = ?", (chat_id, current_month))
+    conn.commit()
+    await message.answer(f"📅 Очки за текущий месяц ({current_month}) для этого чата сброшены!")
+
+
 @dp.message(Command("reset_scores"))
 async def reset_scores(message: Message):
     if message.from_user.id not in ADMIN_IDS:
