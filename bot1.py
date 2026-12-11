@@ -53,6 +53,8 @@ CREATE TABLE IF NOT EXISTS match_rewards (
     match_id INTEGER,
     user_id INTEGER,
     points REAL,
+    main_wins INTEGER DEFAULT 0,
+    extra_wins INTEGER DEFAULT 0,
     PRIMARY KEY (match_id, user_id)
 )
 """)
@@ -73,6 +75,8 @@ CREATE TABLE IF NOT EXISTS monthly_scores (
     chat_id INTEGER,
     month TEXT,
     points REAL DEFAULT 0,
+    main_wins INTEGER DEFAULT 0,
+    extra_wins INTEGER DEFAULT 0,
     username TEXT,
     PRIMARY KEY (user_id, chat_id, month)
 )
@@ -106,16 +110,32 @@ try:
 except sqlite3.OperationalError:
     cursor.execute(
         "CREATE TABLE IF NOT EXISTS monthly_scores_new ("
-        "user_id INTEGER, chat_id INTEGER, month TEXT, points REAL DEFAULT 0, username TEXT, "
+        "user_id INTEGER, chat_id INTEGER, month TEXT, points REAL DEFAULT 0, "
+        "main_wins INTEGER DEFAULT 0, extra_wins INTEGER DEFAULT 0, username TEXT, "
         "PRIMARY KEY (user_id, chat_id, month))"
     )
     try:
-        cursor.execute("INSERT INTO monthly_scores_new (user_id, chat_id, month, points, username) SELECT user_id, 0, month, points, username FROM monthly_scores")
+        cursor.execute(
+            "INSERT INTO monthly_scores_new (user_id, chat_id, month, points, main_wins, extra_wins, username) "
+            "SELECT user_id, 0, month, points, 0, 0, username FROM monthly_scores"
+        )
     except Exception:
         pass
     cursor.execute("DROP TABLE monthly_scores")
     cursor.execute("ALTER TABLE monthly_scores_new RENAME TO monthly_scores")
     conn.commit()
+
+for col_sql in [
+    "ALTER TABLE monthly_scores ADD COLUMN main_wins INTEGER DEFAULT 0",
+    "ALTER TABLE monthly_scores ADD COLUMN extra_wins INTEGER DEFAULT 0",
+    "ALTER TABLE match_rewards ADD COLUMN main_wins INTEGER DEFAULT 0",
+    "ALTER TABLE match_rewards ADD COLUMN extra_wins INTEGER DEFAULT 0",
+]:
+    try:
+        cursor.execute(col_sql)
+        conn.commit()
+    except sqlite3.OperationalError:
+        pass
 
 
 # Единый словарь всех дополнительных ставок: ключ -> (Название, базовые очки)
@@ -790,6 +810,8 @@ async def finish_match(message: Message):
 
     for user_id, bets_list in user_bets.items():
         earned_points = 0.0
+        main_wins_count = 0
+        extra_wins_count = 0
         details = []
 
         for p_type, p_val, stake_paid in bets_list:
@@ -810,6 +832,11 @@ async def finish_match(message: Message):
                     is_win = True
 
             if is_win:
+                if p_type == "main":
+                    main_wins_count += 1
+                else:
+                    extra_wins_count += 1
+
                 if is_admin_match:
                     pts = stake_paid * 2
                 else:
@@ -839,7 +866,14 @@ async def finish_match(message: Message):
 
         if earned_points > 0:
             total_winners += 1
-            cursor.execute("INSERT INTO match_rewards (match_id, user_id, points) VALUES (?, ?, ?)", (match_id, user_id, earned_points))
+            cursor.execute(
+                "INSERT INTO match_rewards (match_id, user_id, points, main_wins, extra_wins) VALUES (?, ?, ?, ?, ?) "
+                "ON CONFLICT(match_id, user_id) DO UPDATE SET points = ?, main_wins = ?, extra_wins = ?",
+                (
+                    match_id, user_id, earned_points, main_wins_count, extra_wins_count,
+                    earned_points, main_wins_count, extra_wins_count,
+                ),
+            )
             cursor.execute(
                 "INSERT OR IGNORE INTO scores (user_id, chat_id, username, points) VALUES (?, ?, 'Игрок', 0.0)",
                 (user_id, chat_id),
@@ -851,11 +885,18 @@ async def finish_match(message: Message):
             uname = uname_row[0] if uname_row else "Игрок"
 
             cursor.execute("""
-                INSERT INTO monthly_scores (user_id, chat_id, month, username, points) 
-                VALUES (?, ?, ?, ?, ?)
+                INSERT INTO monthly_scores (user_id, chat_id, month, username, points, main_wins, extra_wins) 
+                VALUES (?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(user_id, chat_id, month) 
-                DO UPDATE SET points = points + ?, username = ?
-            """, (user_id, chat_id, current_month, uname, earned_points, earned_points, uname))
+                DO UPDATE SET
+                    points = points + ?,
+                    main_wins = main_wins + ?,
+                    extra_wins = extra_wins + ?,
+                    username = ?
+            """, (
+                user_id, chat_id, current_month, uname, earned_points, main_wins_count, extra_wins_count,
+                earned_points, main_wins_count, extra_wins_count, uname,
+            ))
             conn.commit()
 
             cursor.execute("SELECT username, points FROM scores WHERE user_id = ? AND chat_id = ?", (user_id, chat_id))
@@ -900,16 +941,20 @@ async def unfinish_match(message: Message):
         await message.answer(f"⚠️ Матч ID `{match_id}` не числится завершенным.", parse_mode="Markdown")
         return
 
-    cursor.execute("SELECT user_id, points FROM match_rewards WHERE match_id = ?", (match_id,))
+    cursor.execute("SELECT user_id, points, main_wins, extra_wins FROM match_rewards WHERE match_id = ?", (match_id,))
     rewards = cursor.fetchall()
 
     current_month = datetime.now().strftime("%Y-%m")
 
-    for user_id, pts in rewards:
+    for user_id, pts, m_wins, e_wins in rewards:
         cursor.execute("UPDATE scores SET points = MAX(0, points - ?) WHERE user_id = ? AND chat_id = ?", (pts, user_id, chat_id))
         cursor.execute(
-            "UPDATE monthly_scores SET points = MAX(0, points - ?) WHERE user_id = ? AND chat_id = ? AND month = ?",
-            (pts, user_id, chat_id, current_month),
+            "UPDATE monthly_scores SET "
+            "points = MAX(0, points - ?), "
+            "main_wins = MAX(0, main_wins - ?), "
+            "extra_wins = MAX(0, extra_wins - ?) "
+            "WHERE user_id = ? AND chat_id = ? AND month = ?",
+            (pts, m_wins or 0, e_wins or 0, user_id, chat_id, current_month),
         )
 
     if is_admin_match:
@@ -1025,8 +1070,8 @@ async def add_month_points(message: Message):
 
     cursor.execute(
         """
-        INSERT INTO monthly_scores (user_id, chat_id, month, username, points)
-        VALUES (?, ?, ?, ?, ?)
+        INSERT INTO monthly_scores (user_id, chat_id, month, username, points, main_wins, extra_wins)
+        VALUES (?, ?, ?, ?, ?, 0, 0)
         ON CONFLICT(user_id, chat_id, month)
         DO UPDATE SET points = ?, username = ?
         """,
@@ -1058,7 +1103,7 @@ async def reset_scores(message: Message):
         return
     chat_id = message.chat.id
     cursor.execute("UPDATE scores SET points = 0 WHERE chat_id = ?", (chat_id,))
-    cursor.execute("UPDATE monthly_scores SET points = 0 WHERE chat_id = ?", (chat_id,))
+    cursor.execute("UPDATE monthly_scores SET points = 0, main_wins = 0, extra_wins = 0 WHERE chat_id = ?", (chat_id,))
     cursor.execute("DELETE FROM match_rewards WHERE match_id IN (SELECT id FROM matches WHERE chat_id = ?)", (chat_id,))
     conn.commit()
     await message.answer("🔄 Таблицы баллов для этого чата обнулены!")
@@ -1084,7 +1129,8 @@ async def show_table(message: Message):
     cursor.execute("SELECT username, points FROM scores WHERE chat_id = ? ORDER BY points DESC LIMIT 10", (chat_id,))
     top_all = cursor.fetchall()
     cursor.execute(
-        "SELECT username, points FROM monthly_scores WHERE chat_id = ? AND month = ? ORDER BY points DESC LIMIT 10",
+        "SELECT username, points, main_wins, extra_wins FROM monthly_scores "
+        "WHERE chat_id = ? AND month = ? ORDER BY points DESC LIMIT 10",
         (chat_id, current_month),
     )
     top_month = cursor.fetchall()
@@ -1095,9 +1141,9 @@ async def show_table(message: Message):
 
     text = f"📅 <b>СТАТИСТИКА ЗА ТЕКУЩИЙ МЕСЯЦ ({current_month})</b>\n"
     if top_month:
-        for i, (uname, pts) in enumerate(top_month, start=1):
+        for i, (uname, pts, m_wins, e_wins) in enumerate(top_month, start=1):
             p_str = int(pts) if pts.is_integer() else round(pts, 1)
-            text += f"{i}. {uname or 'Игрок'} — <b>{p_str}</b> бал.\n"
+            text += f"{i}. {uname or 'Игрок'} — <b>{p_str}</b> бал. (🎯 исх: {m_wins or 0} | ⚡ доп: {e_wins or 0})\n"
     else:
         text += "<i>В этом месяце еще нет начислений.</i>\n"
 
