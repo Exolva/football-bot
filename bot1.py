@@ -970,6 +970,67 @@ async def add_points(message: Message):
     await message.answer(f"✅ Игроку **{found_username}** изменено на `{fmt(new_points)}` бал. в этом чате.", parse_mode="Markdown")
 
 
+@dp.message(Command("addmonth"))
+async def add_month_points(message: Message):
+    if message.from_user.id not in ADMIN_IDS:
+        return
+    args = message.text.replace("/addmonth", "").strip().split()
+    if len(args) < 2:
+        await message.answer("⚠️ Формат: `/addmonth <имя> <баллы>`", parse_mode="Markdown")
+        return
+    try:
+        points_to_add = float(args[-1])
+    except ValueError:
+        await message.answer("⚠️ Укажите корректное число баллов.", parse_mode="Markdown")
+        return
+
+    target_username = " ".join(args[:-1])
+    chat_id = message.chat.id
+    current_month = datetime.now().strftime("%Y-%m")
+
+    cursor.execute(
+        "SELECT user_id, username, points FROM scores WHERE chat_id = ? AND username LIKE ?",
+        (chat_id, f"%{target_username}%"),
+    )
+    user = cursor.fetchone()
+    if not user:
+        await message.answer(f"❌ Участник '{target_username}' в этом чате не найден.")
+        return
+
+    user_id, found_username, current_total_points = user
+    new_total_points = current_total_points + points_to_add
+
+    cursor.execute(
+        "UPDATE scores SET points = ? WHERE user_id = ? AND chat_id = ?",
+        (new_total_points, user_id, chat_id),
+    )
+    cursor.execute(
+        """
+        INSERT INTO monthly_scores (user_id, chat_id, month, username, points) 
+        VALUES (?, ?, ?, ?, ?)
+        ON CONFLICT(user_id, chat_id, month) 
+        DO UPDATE SET points = points + ?, username = ?
+        """,
+        (user_id, chat_id, current_month, found_username, points_to_add, points_to_add, found_username),
+    )
+    conn.commit()
+
+    cursor.execute(
+        "SELECT points FROM monthly_scores WHERE user_id = ? AND chat_id = ? AND month = ?",
+        (user_id, chat_id, current_month),
+    )
+    month_row = cursor.fetchone()
+    new_month_points = month_row[0] if month_row else points_to_add
+
+    fmt = lambda v: int(v) if float(v).is_integer() else round(float(v), 1)
+    await message.answer(
+        f"✅ Игроку **{found_username}** добавлено `{fmt(points_to_add)}` бал.\n"
+        f"📅 За месяц ({current_month}): `{fmt(new_month_points)}` бал.\n"
+        f"🏆 Всего за всё время: `{fmt(new_total_points)}` бал.",
+        parse_mode="Markdown",
+    )
+
+
 @dp.message(Command("reset_month"))
 async def reset_month_scores(message: Message):
     if message.from_user.id not in ADMIN_IDS:
