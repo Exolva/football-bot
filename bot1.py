@@ -989,21 +989,22 @@ async def add_month_points(message: Message):
     current_month = datetime.now().strftime("%Y-%m")
 
     cursor.execute(
-        "SELECT user_id, username, points FROM scores WHERE chat_id = ? AND username LIKE ?",
+        "SELECT user_id, username FROM scores WHERE chat_id = ? AND username LIKE ?",
         (chat_id, f"%{target_username}%"),
     )
     user = cursor.fetchone()
     if not user:
+        cursor.execute(
+            "SELECT user_id, username FROM monthly_scores WHERE chat_id = ? AND month = ? AND username LIKE ?",
+            (chat_id, current_month, f"%{target_username}%"),
+        )
+        user = cursor.fetchone()
+    if not user:
         await message.answer(f"❌ Участник '{target_username}' в этом чате не найден.")
         return
 
-    user_id, found_username, current_total_points = user
-    new_total_points = current_total_points + points_to_add
+    user_id, found_username = user
 
-    cursor.execute(
-        "UPDATE scores SET points = ? WHERE user_id = ? AND chat_id = ?",
-        (new_total_points, user_id, chat_id),
-    )
     cursor.execute(
         """
         INSERT INTO monthly_scores (user_id, chat_id, month, username, points) 
@@ -1022,11 +1023,18 @@ async def add_month_points(message: Message):
     month_row = cursor.fetchone()
     new_month_points = month_row[0] if month_row else points_to_add
 
+    cursor.execute(
+        "SELECT points FROM scores WHERE user_id = ? AND chat_id = ?",
+        (user_id, chat_id),
+    )
+    total_row = cursor.fetchone()
+    total_points = total_row[0] if total_row else 0.0
+
     fmt = lambda v: int(v) if float(v).is_integer() else round(float(v), 1)
     await message.answer(
-        f"✅ Игроку **{found_username}** добавлено `{fmt(points_to_add)}` бал.\n"
+        f"✅ Игроку **{found_username}** изменено за месяц ({current_month}) на `{fmt(points_to_add)}` бал.\n"
         f"📅 За месяц ({current_month}): `{fmt(new_month_points)}` бал.\n"
-        f"🏆 Всего за всё время: `{fmt(new_total_points)}` бал.",
+        f"🏆 Всего за всё время: `{fmt(total_points)}` бал.",
         parse_mode="Markdown",
     )
 
