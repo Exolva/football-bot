@@ -5,7 +5,7 @@ import random
 import re
 import sqlite3
 from aiogram import Bot, Dispatcher, F
-from aiogram.filters import Command
+from aiogram.filters import Command, CommandObject
 from aiogram.types import (
     BotCommand,
     BotCommandScopeChat,
@@ -51,13 +51,15 @@ CONFIGURED_ADMIN_CHATS = set()
 
 async def delete_command_message(message: Message, delay: float = 0.0):
     if message.chat.type not in {"group", "supergroup"}:
+        print(f"⚠️ Пропущено удаление: chat.type={message.chat.type}")
         return
     try:
         if delay > 0:
             await asyncio.sleep(delay)
-        await message.delete()
-    except Exception:
-        pass
+        await bot.delete_message(chat_id=message.chat.id, message_id=message.message_id)
+        print(f"✅ Удалено сообщение {message.message_id} в чате {message.chat.id}")
+    except Exception as exc:
+        print(f"❌ Ошибка удаления ({message.chat.id}, {message.message_id}): {exc}")
 
 
 async def apply_admin_commands_for_chat(chat_id: int):
@@ -312,7 +314,25 @@ def decorate_match_name(match_name: str) -> str:
     return updated_name
 
 
-async def handle_match_creation(message: Message, is_test: int = 0, is_playoff: int = 0, is_admin_match: int = 0):
+def extract_command_args(message: Message, command: CommandObject | None, cmd_prefix: str) -> str:
+    if command and command.args is not None:
+        return command.args.strip()
+    text = (message.text or "").strip()
+    if text.startswith(cmd_prefix):
+        rest = text[len(cmd_prefix):]
+        if rest.startswith("@"):
+            rest = rest.split(" ", 1)[1] if " " in rest else ""
+        return rest.strip()
+    return text.strip()
+
+
+async def handle_match_creation(
+    message: Message,
+    command: CommandObject | None = None,
+    is_test: int = 0,
+    is_playoff: int = 0,
+    is_admin_match: int = 0,
+):
     if message.from_user.id not in ADMIN_IDS:
         await message.answer("❌ У вас нет прав для создания матчей.")
         return
@@ -324,7 +344,7 @@ async def handle_match_creation(message: Message, is_test: int = 0, is_playoff: 
     else:
         cmd_prefix = "/testmatch" if is_test else ("/playoff" if is_playoff else "/match")
 
-    parts = message.text.replace(cmd_prefix, "").strip().split()
+    parts = extract_command_args(message, command, cmd_prefix).split()
 
     mult_type = "all"
     multiplier = 1.0
@@ -403,35 +423,36 @@ async def handle_match_creation(message: Message, is_test: int = 0, is_playoff: 
         reply_markup=keyboard,
         parse_mode="Markdown",
     )
+    await delete_command_message(message)
 
 
 @dp.message(Command("match"))
-async def create_match(message: Message):
-    await handle_match_creation(message, is_test=0, is_playoff=0, is_admin_match=0)
+async def create_match(message: Message, command: CommandObject):
+    await handle_match_creation(message, command=command, is_test=0, is_playoff=0, is_admin_match=0)
 
 
 @dp.message(Command("testmatch"))
-async def create_test_match(message: Message):
-    await handle_match_creation(message, is_test=1, is_playoff=0, is_admin_match=0)
+async def create_test_match(message: Message, command: CommandObject):
+    await handle_match_creation(message, command=command, is_test=1, is_playoff=0, is_admin_match=0)
 
 
 @dp.message(Command("playoff"))
-async def create_playoff_match(message: Message):
-    await handle_match_creation(message, is_test=0, is_playoff=1, is_admin_match=0)
+async def create_playoff_match(message: Message, command: CommandObject):
+    await handle_match_creation(message, command=command, is_test=0, is_playoff=1, is_admin_match=0)
 
 
 @dp.message(Command("adminmatch"))
-async def create_admin_match(message: Message):
-    await handle_match_creation(message, is_test=0, is_playoff=0, is_admin_match=1)
+async def create_admin_match(message: Message, command: CommandObject):
+    await handle_match_creation(message, command=command, is_test=0, is_playoff=0, is_admin_match=1)
 
 
 @dp.message(Command("delmatch"))
-async def delete_match(message: Message):
+async def delete_match(message: Message, command: CommandObject):
     if message.from_user.id not in ADMIN_IDS:
         await message.answer("❌ У вас нет прав.")
         return
     await ensure_admin_commands(message)
-    args = message.text.replace("/delmatch", "").strip().split()
+    args = extract_command_args(message, command, "/delmatch").split()
     if not args or not args[0].isdigit():
         await message.answer("⚠️ Укажите ID матча! Пример: `/delmatch 1`", parse_mode="Markdown")
         return
@@ -719,8 +740,8 @@ async def process_bet(callback: CallbackQuery):
 
 
 @dp.message(Command("votes"))
-async def show_match_votes(message: Message):
-    args = message.text.replace("/votes", "").strip().split()
+async def show_match_votes(message: Message, command: CommandObject):
+    args = extract_command_args(message, command, "/votes").split()
     if not args or not args[0].isdigit():
         await message.answer("⚠️ Укажите ID матча! Пример: `/votes 1`", parse_mode="Markdown")
         return
@@ -750,6 +771,7 @@ async def show_match_votes(message: Message):
         reply_markup=keyboard,
         parse_mode="HTML",
     )
+    await delete_command_message(message)
 
 
 @dp.callback_query(F.data.startswith("toggle_preds_"))
@@ -826,13 +848,13 @@ async def callback_toggle_preds(callback: CallbackQuery):
 
 
 @dp.message(Command("finish"))
-async def finish_match(message: Message):
+async def finish_match(message: Message, command: CommandObject):
     if message.from_user.id not in ADMIN_IDS:
         await message.answer("❌ У вас нет прав.")
         return
     await ensure_admin_commands(message)
 
-    args = message.text.replace("/finish", "").strip().split()
+    args = extract_command_args(message, command, "/finish").split()
     if not args or not args[0].isdigit():
         await message.answer("⚠️ Укажите ID матча! Пример: `/finish 1 П1 1`", parse_mode="Markdown")
         return
@@ -1027,13 +1049,13 @@ async def finish_match(message: Message):
 
 
 @dp.message(Command("unfinish"))
-async def unfinish_match(message: Message):
+async def unfinish_match(message: Message, command: CommandObject):
     if message.from_user.id not in ADMIN_IDS:
         await message.answer("❌ У вас нет прав.")
         return
     await ensure_admin_commands(message)
 
-    args = message.text.replace("/unfinish", "").strip().split()
+    args = extract_command_args(message, command, "/unfinish").split()
     if not args or not args[0].isdigit():
         await message.answer("⚠️ Укажите ID матча! Пример: `/unfinish 1`", parse_mode="Markdown")
         return
@@ -1092,11 +1114,11 @@ async def unfinish_match(message: Message):
 
 
 @dp.message(Command("addpts"))
-async def add_points(message: Message):
+async def add_points(message: Message, command: CommandObject):
     if message.from_user.id not in ADMIN_IDS:
         return
     await ensure_admin_commands(message)
-    args = message.text.replace("/addpts", "").strip().split()
+    args = extract_command_args(message, command, "/addpts").split()
     if len(args) < 2:
         await message.answer("⚠️ Формат: `/addpts <имя> <баллы>`", parse_mode="Markdown")
         return
@@ -1148,11 +1170,11 @@ async def add_points(message: Message):
 
 
 @dp.message(Command("addmonth"))
-async def add_month_points(message: Message):
+async def add_month_points(message: Message, command: CommandObject):
     if message.from_user.id not in ADMIN_IDS:
         return
     await ensure_admin_commands(message)
-    args = message.text.replace("/addmonth", "").strip().split()
+    args = extract_command_args(message, command, "/addmonth").split()
     if len(args) < 2:
         await message.answer("⚠️ Формат: `/addmonth <имя> <баллы>`", parse_mode="Markdown")
         return
@@ -1261,6 +1283,7 @@ async def show_table(message: Message):
 
     if not top_all and not top_month:
         await message.answer("📊 Таблицы лидеров для этого чата пока пусты.", parse_mode="HTML")
+        await delete_command_message(message)
         return
 
     text = f"📅 <b>СТАТИСТИКА ЗА ТЕКУЩИЙ МЕСЯЦ ({current_month})</b>\n"
@@ -1280,6 +1303,7 @@ async def show_table(message: Message):
         text += "<i>Пусто.</i>"
 
     await message.answer(text, parse_mode="HTML")
+    await delete_command_message(message)
 
 
 async def handle_ping(request):
