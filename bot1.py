@@ -8,7 +8,9 @@ from aiogram import Bot, Dispatcher, F
 from aiogram.filters import Command
 from aiogram.types import (
     BotCommand,
+    BotCommandScopeChat,
     BotCommandScopeChatAdministrators,
+    BotCommandScopeChatMember,
     BotCommandScopeDefault,
     CallbackQuery,
     InlineKeyboardButton,
@@ -19,6 +21,7 @@ from aiohttp import web
 
 TOKEN = os.getenv("BOT_TOKEN")
 ADMIN_IDS = [438944983]
+GROUP_CHAT_IDS: list[int] = []
 
 bot = Bot(token=TOKEN)
 dp = Dispatcher()
@@ -46,24 +49,40 @@ ADMIN_COMMANDS = USER_COMMANDS + [
 CONFIGURED_ADMIN_CHATS = set()
 
 
+async def apply_admin_commands_for_chat(chat_id: int):
+    scopes = [
+        BotCommandScopeChatAdministrators(chat_id=chat_id),
+        *[BotCommandScopeChatMember(chat_id=chat_id, user_id=admin_id) for admin_id in ADMIN_IDS],
+    ]
+    for scope in scopes:
+        try:
+            await bot.delete_my_commands(scope=scope)
+            await bot.set_my_commands(ADMIN_COMMANDS, scope=scope)
+        except Exception as exc:
+            print(f"⚠️ Не удалось обновить команды для scope {scope}: {exc}")
+
+
 async def setup_bot_commands():
     await bot.set_my_commands(USER_COMMANDS, scope=BotCommandScopeDefault())
+
+    for admin_id in ADMIN_IDS:
+        try:
+            await bot.delete_my_commands(scope=BotCommandScopeChat(chat_id=admin_id))
+            await bot.set_my_commands(ADMIN_COMMANDS, scope=BotCommandScopeChat(chat_id=admin_id))
+        except Exception as exc:
+            print(f"⚠️ Не удалось обновить команды в личке админа {admin_id}: {exc}")
+
+    for chat_id in GROUP_CHAT_IDS:
+        await apply_admin_commands_for_chat(chat_id)
+        CONFIGURED_ADMIN_CHATS.add(chat_id)
 
 
 async def ensure_admin_commands(message: Message):
     if message.chat.type not in {"group", "supergroup"}:
         return
     chat_id = message.chat.id
-    if chat_id in CONFIGURED_ADMIN_CHATS:
-        return
-    try:
-        await bot.set_my_commands(
-            ADMIN_COMMANDS,
-            scope=BotCommandScopeChatAdministrators(chat_id=chat_id),
-        )
-        CONFIGURED_ADMIN_CHATS.add(chat_id)
-    except Exception:
-        pass
+    await apply_admin_commands_for_chat(chat_id)
+    CONFIGURED_ADMIN_CHATS.add(chat_id)
 
 
 # --- БАЗА ДАННЫХ (SQLite) ---
@@ -133,6 +152,16 @@ CREATE TABLE IF NOT EXISTS monthly_scores (
 )
 """)
 
+cursor.execute("""
+CREATE TABLE IF NOT EXISTS monthly_cycles (
+    chat_id INTEGER,
+    month TEXT,
+    started_at TEXT,
+    PRIMARY KEY (chat_id, month)
+)
+""")
+conn.commit()
+
 # --- МИГРАЦИИ И ОБНОВЛЕНИЕ СТРУКТУРЫ ДЛЯ МУЛЬТИЧАТОВ ---
 try:
     cursor.execute("ALTER TABLE matches ADD COLUMN chat_id INTEGER DEFAULT 0")
@@ -189,6 +218,23 @@ for col_sql in [
         pass
 
 
+def ensure_fresh_month(chat_id: int, month: str):
+    cursor.execute(
+        "SELECT 1 FROM monthly_cycles WHERE chat_id = ? AND month = ?",
+        (chat_id, month),
+    )
+    if not cursor.fetchone():
+        cursor.execute(
+            "DELETE FROM monthly_scores WHERE chat_id = ? AND month = ?",
+            (chat_id, month),
+        )
+        cursor.execute(
+            "INSERT OR IGNORE INTO monthly_cycles (chat_id, month, started_at) VALUES (?, ?, ?)",
+            (chat_id, month, datetime.now().isoformat()),
+        )
+        conn.commit()
+
+
 # Единый словарь всех дополнительных ставок: ключ -> (Название, базовые очки)
 EXTRA_BETS_CONFIG = {
     "no_goals": ("🛡 Матч без голов (0:0)", 6),
@@ -215,7 +261,6 @@ EXTRA_BETS_CONFIG = {
     "adv_К2": ("🏆 Проход К2", 3),
 }
 
-# Нормализация старых обрезанных ключей в БД (own -> own_goal, no -> no_goals, var -> var_cancel, ht -> ht_win)
 LEGACY_KEY_MAP = {
     "ht": "ht_win",
     "own": "own_goal",
@@ -228,7 +273,6 @@ def normalize_pred_type(p_type: str) -> str:
     return LEGACY_KEY_MAP.get(p_type, p_type)
 
 
-# --- АВТОМАТИЧЕСКОЕ ДОБАВЛЕНИЕ ФЛАЖКОВ СТРАН ---
 def decorate_match_name(match_name: str) -> str:
     decorations = {
         "украина": "🇺🇦", "ukraine": "🇺🇦", "англия": "🏴󠁧󠁢󠁥󠁮󠁧󠁿", "england": "🏴󠁧󠁢󠁥󠁮󠁧󠁿",
@@ -245,7 +289,7 @@ def decorate_match_name(match_name: str) -> str:
         "мексика": "🇲🇽", "mexico": "🇲🇽", "сша": "🇺🇸", "usa": "🇺🇸",
         "шахтер": "🇺🇦", "динамо": "🇺🇦", "арсенал": "🏴󠁧󠁢󠁥󠁮󠁧󠁿", "реал мадрид": "🇪🇸",
         "барселона": "🇪🇸", "интер": "🇮🇹", "милан": "🇮🇹", "ювентус": "🇮🇹",
-        "бавария": "🇩🇪", "псг": "🇫🇷"
+        "бавария": "🇩🇪", "псг": "🇫🇷",
     }
     updated_name = match_name
     sorted_keys = sorted(decorations.keys(), key=len, reverse=True)
@@ -257,7 +301,6 @@ def decorate_match_name(match_name: str) -> str:
     return updated_name
 
 
-# --- СОЗДАНИЕ МАТЧА В КОМПАКТНОМ ВИДЕ С КНОПКОЙ ---
 async def handle_match_creation(message: Message, is_test: int = 0, is_playoff: int = 0, is_admin_match: int = 0):
     if message.from_user.id not in ADMIN_IDS:
         await message.answer("❌ У вас нет прав для создания матчей.")
@@ -395,7 +438,6 @@ async def delete_match(message: Message):
     await message.answer(f"🗑 **Матч успешно удален!**\n🏟 *{match_name}* (ID: {match_id})", parse_mode="Markdown")
 
 
-# --- РАЗВОРАЧИВАНИЕ ПОЛНОГО ВИДА СТАВОК ---
 @dp.callback_query(F.data.startswith("open_match_"))
 async def open_match_bets(callback: CallbackQuery):
     match_id = int(callback.data.split("_")[2])
@@ -463,7 +505,6 @@ async def open_match_bets(callback: CallbackQuery):
             keyboard_rows.append([InlineKeyboardButton(text=f"{idx}. {title} ({pts_val}б)", callback_data=f"bet_{match_id}_{norm_type}")])
 
     keyboard_rows.append([InlineKeyboardButton(text="◀️ Свернуть прогноз", callback_data=f"close_match_{match_id}")])
-
     keyboard = InlineKeyboardMarkup(inline_keyboard=keyboard_rows)
 
     if is_test:
@@ -623,6 +664,7 @@ async def process_bet(callback: CallbackQuery):
 
     stake_cost = calc_stake_cost()
     current_month = datetime.now().strftime("%Y-%m")
+    ensure_fresh_month(chat_id, current_month)
 
     if is_admin_match and stake_cost > 0:
         cursor.execute("SELECT points FROM scores WHERE user_id = ? AND chat_id = ?", (user_id, chat_id))
@@ -664,7 +706,6 @@ async def process_bet(callback: CallbackQuery):
         await callback.answer("⚠️ Ошибка сохранения.", show_alert=True)
 
 
-# --- ПРОМОТР ПРОГНОЗОВ (/votes) ---
 @dp.message(Command("votes"))
 async def show_match_votes(message: Message):
     args = message.text.replace("/votes", "").strip().split()
@@ -745,14 +786,12 @@ async def callback_toggle_preds(callback: CallbackQuery):
         return
 
     users_data = {}
-
     for uid, uname, raw_p_type, p_val in predictions:
         name = uname if uname else f"ID: {uid}"
         if name not in users_data:
             users_data[name] = []
 
         p_type = normalize_pred_type(raw_p_type)
-
         if p_type == "main":
             users_data[name].append(f"Исход: <b>{p_val}</b>")
         else:
@@ -774,7 +813,6 @@ async def callback_toggle_preds(callback: CallbackQuery):
         await callback.answer("🔓 Открыто!", show_alert=False)
 
 
-# --- ПОДВЕДЕНИЕ ИТОГОВ (/finish) ---
 @dp.message(Command("finish"))
 async def finish_match(message: Message):
     if message.from_user.id not in ADMIN_IDS:
@@ -860,6 +898,8 @@ async def finish_match(message: Message):
         return
 
     current_month = datetime.now().strftime("%Y-%m")
+    ensure_fresh_month(chat_id, current_month)
+
     results_text += "🏆 **Результаты игроков:**\n"
     total_winners = 0
 
@@ -972,7 +1012,6 @@ async def finish_match(message: Message):
     await message.answer(results_text, parse_mode="Markdown")
 
 
-# --- ОТМЕНА ИТОГОВ (/unfinish) ---
 @dp.message(Command("unfinish"))
 async def unfinish_match(message: Message):
     if message.from_user.id not in ADMIN_IDS:
@@ -1001,6 +1040,7 @@ async def unfinish_match(message: Message):
     rewards = cursor.fetchall()
 
     current_month = datetime.now().strftime("%Y-%m")
+    ensure_fresh_month(chat_id, current_month)
 
     for user_id, pts, m_wins, e_wins in rewards:
         cursor.execute("UPDATE scores SET points = MAX(0, points - ?) WHERE user_id = ? AND chat_id = ?", (pts, user_id, chat_id))
@@ -1061,6 +1101,7 @@ async def add_points(message: Message):
     user = cursor.fetchone()
     if not user:
         current_month = datetime.now().strftime("%Y-%m")
+        ensure_fresh_month(chat_id, current_month)
         cursor.execute(
             "SELECT user_id, username FROM monthly_scores WHERE chat_id = ? AND month = ? AND username LIKE ?",
             (chat_id, current_month, f"%{target_username}%"),
@@ -1108,6 +1149,7 @@ async def add_month_points(message: Message):
     target_username = " ".join(args[:-1])
     chat_id = message.chat.id
     current_month = datetime.now().strftime("%Y-%m")
+    ensure_fresh_month(chat_id, current_month)
 
     cursor.execute(
         "SELECT user_id, username FROM scores WHERE chat_id = ? AND username LIKE ?",
@@ -1186,6 +1228,7 @@ async def clear_matches(message: Message):
 async def show_table(message: Message):
     chat_id = message.chat.id
     current_month = datetime.now().strftime("%Y-%m")
+    ensure_fresh_month(chat_id, current_month)
 
     cursor.execute("SELECT username, points FROM scores WHERE chat_id = ? ORDER BY points DESC LIMIT 10", (chat_id,))
     top_all = cursor.fetchall()
