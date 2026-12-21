@@ -49,6 +49,17 @@ ADMIN_COMMANDS = USER_COMMANDS + [
 CONFIGURED_ADMIN_CHATS = set()
 
 
+async def delete_command_message(message: Message, delay: float = 0.0):
+    if message.chat.type not in {"group", "supergroup"}:
+        return
+    try:
+        if delay > 0:
+            await asyncio.sleep(delay)
+        await message.delete()
+    except Exception:
+        pass
+
+
 async def apply_admin_commands_for_chat(chat_id: int):
     scopes = [
         BotCommandScopeChatAdministrators(chat_id=chat_id),
@@ -436,6 +447,7 @@ async def delete_match(message: Message):
     cursor.execute("DELETE FROM matches WHERE id = ?", (match_id,))
     conn.commit()
     await message.answer(f"🗑 **Матч успешно удален!**\n🏟 *{match_name}* (ID: {match_id})", parse_mode="Markdown")
+    await delete_command_message(message)
 
 
 @dp.callback_query(F.data.startswith("open_match_"))
@@ -895,6 +907,7 @@ async def finish_match(message: Message):
         results_text += "🧪 Это был тестовый матч, очки не начислялись."
         conn.commit()
         await message.answer(results_text, parse_mode="Markdown")
+        await delete_command_message(message)
         return
 
     current_month = datetime.now().strftime("%Y-%m")
@@ -1010,6 +1023,7 @@ async def finish_match(message: Message):
         results_text += "Никто не набрал баллы в этом матче 😢"
 
     await message.answer(results_text, parse_mode="Markdown")
+    await delete_command_message(message)
 
 
 @dp.message(Command("unfinish"))
@@ -1074,6 +1088,7 @@ async def unfinish_match(message: Message):
         f"✅ Начисленные баллы аннулированы.{refund_note} Прием прогнозов возобновлен.",
         parse_mode="Markdown",
     )
+    await delete_command_message(message)
 
 
 @dp.message(Command("addpts"))
@@ -1129,6 +1144,7 @@ async def add_points(message: Message):
         f"✅ Игроку **{found_username}** задано за всё время: `{fmt(points_to_set)}` бал.",
         parse_mode="Markdown",
     )
+    await delete_command_message(message)
 
 
 @dp.message(Command("addmonth"))
@@ -1184,6 +1200,7 @@ async def add_month_points(message: Message):
         f"✅ Игроку **{found_username}** задано за месяц ({current_month}): `{fmt(points_to_set)}` бал.",
         parse_mode="Markdown",
     )
+    await delete_command_message(message)
 
 
 @dp.message(Command("reset_month"))
@@ -1196,6 +1213,7 @@ async def reset_month_scores(message: Message):
     cursor.execute("DELETE FROM monthly_scores WHERE chat_id = ? AND month = ?", (chat_id, current_month))
     conn.commit()
     await message.answer(f"📅 Очки за текущий месяц ({current_month}) для этого чата сброшены!")
+    await delete_command_message(message)
 
 
 @dp.message(Command("reset_scores"))
@@ -1209,6 +1227,7 @@ async def reset_scores(message: Message):
     cursor.execute("DELETE FROM match_rewards WHERE match_id IN (SELECT id FROM matches WHERE chat_id = ?)", (chat_id,))
     conn.commit()
     await message.answer("🔄 Таблицы баллов для этого чата обнулены!")
+    await delete_command_message(message)
 
 
 @dp.message(Command("clear_matches"))
@@ -1222,6 +1241,7 @@ async def clear_matches(message: Message):
     cursor.execute("DELETE FROM matches WHERE chat_id = ?", (chat_id,))
     conn.commit()
     await message.answer("🗑 База данных матчей для этого чата очищена!")
+    await delete_command_message(message)
 
 
 @dp.message(Command("table"))
