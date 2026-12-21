@@ -6,7 +6,15 @@ import re
 import sqlite3
 from aiogram import Bot, Dispatcher, F
 from aiogram.filters import Command
-from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
+from aiogram.types import (
+    BotCommand,
+    BotCommandScopeChatAdministrators,
+    BotCommandScopeDefault,
+    CallbackQuery,
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    Message,
+)
 from aiohttp import web
 
 TOKEN = os.getenv("BOT_TOKEN")
@@ -14,6 +22,49 @@ ADMIN_IDS = [438944983]
 
 bot = Bot(token=TOKEN)
 dp = Dispatcher()
+
+USER_COMMANDS = [
+    BotCommand(command="table", description="Таблицы лидеров (месяц и всё время)"),
+    BotCommand(command="votes", description="Прогнозы на матч: /votes ID"),
+]
+
+ADMIN_COMMANDS = USER_COMMANDS + [
+    BotCommand(command="match", description="Создать матч"),
+    BotCommand(command="testmatch", description="Создать тестовый матч"),
+    BotCommand(command="playoff", description="Создать матч плей-офф"),
+    BotCommand(command="adminmatch", description="Создать матч от админа"),
+    BotCommand(command="finish", description="Завершить матч: /finish ID исход"),
+    BotCommand(command="unfinish", description="Отменить итоги: /unfinish ID"),
+    BotCommand(command="delmatch", description="Удалить матч: /delmatch ID"),
+    BotCommand(command="addpts", description="Баллы за всё время: /addpts имя баллы"),
+    BotCommand(command="addmonth", description="Баллы за месяц: /addmonth имя баллы"),
+    BotCommand(command="reset_month", description="Сбросить текущий месяц"),
+    BotCommand(command="reset_scores", description="Обнулить таблицы чата"),
+    BotCommand(command="clear_matches", description="Очистить матчи чата"),
+]
+
+CONFIGURED_ADMIN_CHATS = set()
+
+
+async def setup_bot_commands():
+    await bot.set_my_commands(USER_COMMANDS, scope=BotCommandScopeDefault())
+
+
+async def ensure_admin_commands(message: Message):
+    if message.chat.type not in {"group", "supergroup"}:
+        return
+    chat_id = message.chat.id
+    if chat_id in CONFIGURED_ADMIN_CHATS:
+        return
+    try:
+        await bot.set_my_commands(
+            ADMIN_COMMANDS,
+            scope=BotCommandScopeChatAdministrators(chat_id=chat_id),
+        )
+        CONFIGURED_ADMIN_CHATS.add(chat_id)
+    except Exception:
+        pass
+
 
 # --- БАЗА ДАННЫХ (SQLite) ---
 conn = sqlite3.connect("football_bot_strict.db", check_same_thread=False)
@@ -212,6 +263,8 @@ async def handle_match_creation(message: Message, is_test: int = 0, is_playoff: 
         await message.answer("❌ У вас нет прав для создания матчей.")
         return
 
+    await ensure_admin_commands(message)
+
     if is_admin_match:
         cmd_prefix = "/adminmatch"
     else:
@@ -323,6 +376,7 @@ async def delete_match(message: Message):
     if message.from_user.id not in ADMIN_IDS:
         await message.answer("❌ У вас нет прав.")
         return
+    await ensure_admin_commands(message)
     args = message.text.replace("/delmatch", "").strip().split()
     if not args or not args[0].isdigit():
         await message.answer("⚠️ Укажите ID матча! Пример: `/delmatch 1`", parse_mode="Markdown")
@@ -726,6 +780,7 @@ async def finish_match(message: Message):
     if message.from_user.id not in ADMIN_IDS:
         await message.answer("❌ У вас нет прав.")
         return
+    await ensure_admin_commands(message)
 
     args = message.text.replace("/finish", "").strip().split()
     if not args or not args[0].isdigit():
@@ -923,6 +978,7 @@ async def unfinish_match(message: Message):
     if message.from_user.id not in ADMIN_IDS:
         await message.answer("❌ У вас нет прав.")
         return
+    await ensure_admin_commands(message)
 
     args = message.text.replace("/unfinish", "").strip().split()
     if not args or not args[0].isdigit():
@@ -984,6 +1040,7 @@ async def unfinish_match(message: Message):
 async def add_points(message: Message):
     if message.from_user.id not in ADMIN_IDS:
         return
+    await ensure_admin_commands(message)
     args = message.text.replace("/addpts", "").strip().split()
     if len(args) < 2:
         await message.answer("⚠️ Формат: `/addpts <имя> <баллы>`", parse_mode="Markdown")
@@ -1037,6 +1094,7 @@ async def add_points(message: Message):
 async def add_month_points(message: Message):
     if message.from_user.id not in ADMIN_IDS:
         return
+    await ensure_admin_commands(message)
     args = message.text.replace("/addmonth", "").strip().split()
     if len(args) < 2:
         await message.answer("⚠️ Формат: `/addmonth <имя> <баллы>`", parse_mode="Markdown")
@@ -1090,6 +1148,7 @@ async def add_month_points(message: Message):
 async def reset_month_scores(message: Message):
     if message.from_user.id not in ADMIN_IDS:
         return
+    await ensure_admin_commands(message)
     chat_id = message.chat.id
     current_month = datetime.now().strftime("%Y-%m")
     cursor.execute("DELETE FROM monthly_scores WHERE chat_id = ? AND month = ?", (chat_id, current_month))
@@ -1101,6 +1160,7 @@ async def reset_month_scores(message: Message):
 async def reset_scores(message: Message):
     if message.from_user.id not in ADMIN_IDS:
         return
+    await ensure_admin_commands(message)
     chat_id = message.chat.id
     cursor.execute("UPDATE scores SET points = 0 WHERE chat_id = ?", (chat_id,))
     cursor.execute("UPDATE monthly_scores SET points = 0, main_wins = 0, extra_wins = 0 WHERE chat_id = ?", (chat_id,))
@@ -1113,6 +1173,7 @@ async def reset_scores(message: Message):
 async def clear_matches(message: Message):
     if message.from_user.id not in ADMIN_IDS:
         return
+    await ensure_admin_commands(message)
     chat_id = message.chat.id
     cursor.execute("DELETE FROM predictions WHERE match_id IN (SELECT id FROM matches WHERE chat_id = ?)", (chat_id,))
     cursor.execute("DELETE FROM match_rewards WHERE match_id IN (SELECT id FROM matches WHERE chat_id = ?)", (chat_id,))
@@ -1181,6 +1242,7 @@ async def main():
     print("Запуск веб-сервера и Telegram бота...")
     asyncio.create_task(run_web_server())
 
+    await setup_bot_commands()
     await bot.delete_webhook(drop_pending_updates=True)
     await dp.start_polling(bot)
 
